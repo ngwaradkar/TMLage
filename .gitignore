@@ -1,0 +1,17 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Excel input files (sensitive data – don't commit)
+*.xlsb
+*.xlsx
+~$*
+
+# Environment
+.env
+venv/
+.venv/
+
+# Streamlit
+.streamlit/secrets.toml
