@@ -127,13 +127,17 @@ def _read_xlsb(file_bytes: bytes) -> pd.DataFrame:
     df = pd.DataFrame(rows)
     if df.empty:
         raise ValueError("Uploaded XLSB file appears to be empty.")
-    df.columns = df.iloc[0]
+    # Strip whitespace from column names (pyxlsb can return trailing spaces)
+    df.columns = [str(c).strip() if c is not None else "" for c in df.iloc[0]]
     df = df.iloc[1:].reset_index(drop=True)
     return df
 
 
 def _read_xlsx(file_bytes: bytes) -> pd.DataFrame:
-    return pd.read_excel(BytesIO(file_bytes), header=0)
+    df = pd.read_excel(BytesIO(file_bytes), header=0)
+    # Strip whitespace from column names for consistency
+    df.columns = [str(c).strip() for c in df.columns]
+    return df
 
 
 def read_float_report(file_bytes: bytes, filename: str) -> pd.DataFrame:
