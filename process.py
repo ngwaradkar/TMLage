@@ -189,17 +189,27 @@ def process_aging(
 
     def _col(name: str) -> str:
         """Find the actual column name regardless of whitespace/case."""
-        # exact match first
         if name in df.columns:
             return name
-        # upper-case lookup
         key = name.strip().upper()
         if key in col_upper:
             return col_upper[key]
-        raise KeyError(
-            f"Column '{name}' not found in file. "
-            f"Columns present: {list(df.columns)}"
-        )
+        
+        # Check if they uploaded an output/summary template file
+        cols_str = str(list(df.columns))
+        if "Unnamed: 0" in cols_str or "SR NO" in cols_str and "Ageing" in cols_str:
+            raise ValueError(
+                f"Required column '{name}' is missing. It looks like you uploaded the "
+                f"**Paint and WBS Ageing analysis** output report/template by mistake instead of the "
+                f"raw **PPC Float Report**! Please upload the raw Float Report (containing columns "
+                f"like BIW LIFTING, PTCED, PBS LIFT, PRODUCT, etc.)."
+            )
+        else:
+            raise ValueError(
+                f"Required column '{name}' was not found in the uploaded file. "
+                f"Available columns: {list(df.columns)}. "
+                f"Please ensure you are uploading the correct PPC Float Report."
+            )
 
     biw_col   = _col("BIW LIFTING")
     ptced_col = _col("PTCED")
