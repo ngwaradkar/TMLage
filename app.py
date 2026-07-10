@@ -336,6 +336,7 @@ with st.sidebar:
 
     st.divider()
     st.caption("TML Paint Shop · Aging Report Tool · v1.0")
+    st.caption("Created by: **Nikhil Waradkar**")
 
 
 # ──────────────────────────────────────────────────────────────
@@ -413,8 +414,9 @@ if generate:
                 analysis_date=analysis_date,
             )
         except Exception as exc:
-            st.error(f"❌ Error processing file: {exc}")
-            with st.expander("Details"):
+            st.error("❌ You have uploaded a wrong file! Please make sure to upload the correct raw PPC Float Report.")
+            st.warning(f"**Error Details:** {exc}")
+            with st.expander("Show detailed traceback"):
                 st.exception(exc)
             st.stop()
 
@@ -637,3 +639,14 @@ with tab_pt:
             _style_aging, subset=["Ageing"]
         )
         st.dataframe(styled, use_container_width=True, hide_index=True, height=500)
+
+# ── Footer ──────────────────────────────────────────────────
+st.markdown(
+    """
+    <div style="text-align: center; color: #64748b; font-size: 0.85rem; margin-top: 4rem; padding-top: 1rem; border-top: 1px solid rgba(100, 180, 255, 0.1);">
+        <p>© 2026 TML Paint Shop. All rights reserved.</p>
+        <p>App designed & developed by <strong>Nikhil Waradkar</strong></p>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
