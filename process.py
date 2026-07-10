@@ -181,13 +181,38 @@ def process_aging(
 
     df = read_float_report(file_bytes, filename)
 
+    # ── Normalise column names: strip all whitespace ──
+    df.columns = [str(c).strip() for c in df.columns]
+
+    # Build uppercase lookup to find columns case/space-insensitively
+    col_upper = {str(c).upper(): str(c) for c in df.columns}
+
+    def _col(name: str) -> str:
+        """Find the actual column name regardless of whitespace/case."""
+        # exact match first
+        if name in df.columns:
+            return name
+        # upper-case lookup
+        key = name.strip().upper()
+        if key in col_upper:
+            return col_upper[key]
+        raise KeyError(
+            f"Column '{name}' not found in file. "
+            f"Columns present: {list(df.columns)}"
+        )
+
+    biw_col   = _col("BIW LIFTING")
+    ptced_col = _col("PTCED")
+    pbs_col   = _col("PBS LIFT")
+    prod_col  = _col("PRODUCT")
+
     # Parse timestamp columns
-    df["BIW_DT"]  = df["BIW LIFTING"].apply(_parse_dt)
-    df["PTCED_DT"] = df["PTCED"].apply(_parse_dt)
-    df["PBS_DT"]   = df["PBS LIFT"].apply(_parse_dt)
+    df["BIW_DT"]  = df[biw_col].apply(_parse_dt)
+    df["PTCED_DT"] = df[ptced_col].apply(_parse_dt)
+    df["PBS_DT"]   = df[pbs_col].apply(_parse_dt)
 
     # Apply product mapping; TAYRONA rows drop out (map returns NaN)
-    df["MODEL_NAME"] = df["PRODUCT"].map(PRODUCT_MAP)
+    df["MODEL_NAME"] = df[prod_col].map(PRODUCT_MAP)
     df_valid = df[df["MODEL_NAME"].notna()].copy()
 
     # ── BIW to PT: BIW LIFTING filled, PTCED empty ──
@@ -409,7 +434,7 @@ def _fill_detail(ws, df: pd.DataFrame, date_col: str):
             row.get("MODEL_NAME", ""),
             row.get("COLOUR", ""),
             row.get("SHOP", ""),
-            row.get(date_col, ""),
+            row.get(date_col, row.get(date_col.strip(), "")),
             ageing,
         ]
 
