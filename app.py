@@ -360,8 +360,8 @@ with up_col:
     st.markdown('<p class="section-label">📁 Upload Float Report</p>', unsafe_allow_html=True)
     uploaded = st.file_uploader(
         "PPC Float Report",
-        type=["xlsb", "xlsx"],
-        help="Upload the PPC Float Report exported from SAP (XLSB or XLSX).",
+        type=["xlsb", "xlsx", "xls", "csv"],
+        help="Upload the PPC Float Report exported from SAP (CSV, XLSX, XLS, or XLSB).",
         label_visibility="collapsed",
     )
 

@@ -140,9 +140,22 @@ def _read_xlsx(file_bytes: bytes) -> pd.DataFrame:
     return df
 
 
+def _read_csv(file_bytes: bytes) -> pd.DataFrame:
+    try:
+        df = pd.read_csv(BytesIO(file_bytes), header=0, encoding="utf-8")
+    except UnicodeDecodeError:
+        df = pd.read_csv(BytesIO(file_bytes), header=0, encoding="cp1252")
+    # Strip whitespace from column names for consistency
+    df.columns = [str(c).strip() for c in df.columns]
+    return df
+
+
 def read_float_report(file_bytes: bytes, filename: str) -> pd.DataFrame:
-    if filename.lower().endswith(".xlsb"):
+    fn_lower = filename.lower()
+    if fn_lower.endswith(".xlsb"):
         return _read_xlsb(file_bytes)
+    elif fn_lower.endswith(".csv"):
+        return _read_csv(file_bytes)
     return _read_xlsx(file_bytes)
 
 
