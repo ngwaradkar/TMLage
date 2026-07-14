@@ -4,6 +4,7 @@ Reads PPC Float Report (XLSB/XLSX) and generates Paint & WBS Ageing Analysis Exc
 """
 
 import os
+import re
 import tempfile
 import datetime
 from io import BytesIO
@@ -15,6 +16,26 @@ from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
 # ─────────────────────────────────────────────
+#  Helpers & Date extraction
+# ─────────────────────────────────────────────
+def extract_date_from_filename(filename: str) -> datetime.date | None:
+    if not filename:
+        return None
+    # Matches dd_mm_yyyy or d_m_yyyy or dd-mm-yyyy etc.
+    match = re.search(r"(\d{1,2})[-_.](\d{1,2})[-_.](\d{4})", filename)
+    if match:
+        d, m, y = map(int, match.groups())
+        try:
+            return datetime.date(y, m, d)
+        except ValueError:
+            try:
+                return datetime.date(y, d, m)
+            except ValueError:
+                pass
+    return None
+
+
+# ─────────────────────────────────────────────
 #  Product code → display name mapping
 #  TAYRONA (Safari EV) excluded – single car,
 #  project under development
@@ -22,13 +43,13 @@ from openpyxl.utils import get_column_letter
 PRODUCT_MAP = {
     "HORNBILL": "Punch",
     "NOVA":     "Nova",
-    "ETURNA":   "eTurna",
+    "ETURNA":   "Harrier EV",
     "Q5":       "Harrier",
     "GRAVITAS": "Safari",
     # TAYRONA → excluded
 }
 
-MODEL_ORDER = ["Punch", "Nova", "Harrier", "Safari", "eTurna"]
+MODEL_ORDER = ["Punch", "Nova", "Harrier", "Safari", "Harrier EV"]
 
 BUCKET_ORDER = [
     "More than 15 days",
@@ -152,11 +173,44 @@ def _read_csv(file_bytes: bytes) -> pd.DataFrame:
 
 def read_float_report(file_bytes: bytes, filename: str) -> pd.DataFrame:
     fn_lower = filename.lower()
+    
+    # Try reading based on extension first
     if fn_lower.endswith(".xlsb"):
-        return _read_xlsb(file_bytes)
+        try:
+            return _read_xlsb(file_bytes)
+        except Exception:
+            pass
     elif fn_lower.endswith(".csv"):
+        try:
+            return _read_csv(file_bytes)
+        except Exception:
+            pass
+    elif fn_lower.endswith((".xlsx", ".xls")):
+        try:
+            return _read_xlsx(file_bytes)
+        except Exception:
+            pass
+
+    # Fallback/Auto-detection: try parsing formats sequentially
+    try:
+        return _read_xlsb(file_bytes)
+    except Exception:
+        pass
+
+    try:
+        return _read_xlsx(file_bytes)
+    except Exception:
+        pass
+
+    try:
         return _read_csv(file_bytes)
-    return _read_xlsx(file_bytes)
+    except Exception:
+        pass
+
+    raise ValueError(
+        "Could not automatically detect the file format. Please ensure you are uploading "
+        "a valid raw PPC Float Report (XLSB, XLSX, XLS, or CSV)."
+    )
 
 
 # ─────────────────────────────────────────────
@@ -197,16 +251,19 @@ def process_aging(
     # ── Normalise column names: strip all whitespace ──
     df.columns = [str(c).strip() for c in df.columns]
 
-    # Build uppercase lookup to find columns case/space-insensitively
-    col_upper = {str(c).upper(): str(c) for c in df.columns}
+    # Build normalized lookup to find columns case/space/underscore/hyphen-insensitively
+    def normalize_str(s: str) -> str:
+        return s.replace(" ", "").replace("_", "").replace("-", "").upper()
+
+    col_normalized = {normalize_str(c): c for c in df.columns}
 
     def _col(name: str) -> str:
-        """Find the actual column name regardless of whitespace/case."""
+        """Find the actual column name regardless of whitespace/case/delimiters."""
         if name in df.columns:
             return name
-        key = name.strip().upper()
-        if key in col_upper:
-            return col_upper[key]
+        norm_name = normalize_str(name)
+        if norm_name in col_normalized:
+            return col_normalized[norm_name]
         
         # Check if they uploaded an output/summary template file
         cols_str = str(list(df.columns))
@@ -228,6 +285,16 @@ def process_aging(
     ptced_col = _col("PTCED")
     pbs_col   = _col("PBS LIFT")
     prod_col  = _col("PRODUCT")
+    biw_num_col = _col("BIW NUMBER")
+    vin_col   = _col("VIN")
+    vcode_col = _col("VEHICLE CODE")
+    desc_col  = _col("SALES DESCRIPTION")
+    colour_col = _col("COLOUR")
+    hold_col  = None
+    try:
+        hold_col = _col("HOLD BY")
+    except Exception:
+        pass
 
     # Parse timestamp columns
     df["BIW_DT"]  = df[biw_col].apply(_parse_dt)
@@ -242,6 +309,7 @@ def process_aging(
     df_biw = df_valid[
         df_valid["BIW_DT"].notna() & df_valid["PTCED_DT"].isna()
     ].copy()
+    df_biw = df_biw.drop_duplicates(subset=[biw_num_col], keep="first")
     df_biw["aging_days"] = df_biw["BIW_DT"].apply(
         lambda x: _aging_days(x, analysis_date, holiday_dates)
     )
@@ -254,6 +322,7 @@ def process_aging(
     df_pt = df_valid[
         df_valid["PTCED_DT"].notna() & df_valid["PBS_DT"].isna()
     ].copy()
+    df_pt = df_pt.drop_duplicates(subset=[biw_num_col], keep="first")
     df_pt["aging_days"] = df_pt["PTCED_DT"].apply(
         lambda x: _aging_days(x, analysis_date, holiday_dates)
     )
@@ -262,12 +331,83 @@ def process_aging(
     df_pt = df_pt.sort_values("PTCED_DT").reset_index(drop=True)
     df_pt["SR NO"] = range(1, len(df_pt) + 1)
 
+    # ── PBS Aging: PBS LIFT filled ──
+    df_pbs_raw = df_valid[df_valid["PBS_DT"].notna()].copy()
+    df_pbs_raw["aging_days"] = df_pbs_raw["PBS_DT"].apply(
+        lambda x: _aging_days(x, analysis_date, holiday_dates)
+    )
+    df_pbs_raw = df_pbs_raw[df_pbs_raw["aging_days"] > 0].copy()   # exclude same-day
+    df_pbs_raw["Ageing"] = df_pbs_raw["aging_days"].apply(_bucket_label)
+
+    # Resolve new columns
+    df_pbs_raw["VIN"] = df_pbs_raw[vin_col]
+    df_pbs_raw["VEHICLE CODE"] = df_pbs_raw[vcode_col]
+    df_pbs_raw["SALES DESCRIPTION"] = df_pbs_raw[desc_col]
+    if hold_col and hold_col in df_pbs_raw.columns:
+        df_pbs_raw["HOLD BY"] = df_pbs_raw[hold_col]
+    else:
+        df_pbs_raw["HOLD BY"] = ""
+
+    # Group by BIW NUMBER to aggregate reasons case-insensitively and keep vehicle counts unique
+    agg_dict = {
+        "MODEL_NAME": "first",
+        "COLOUR": "first",
+        "SHOP": "first",
+        "PBS_DT": "first",
+        "PBS LIFT": "first",
+        "aging_days": "first",
+        "Ageing": "first",
+        "VIN": "first",
+        "VEHICLE CODE": "first",
+        "SALES DESCRIPTION": "first",
+        "HOLD BY": "first",
+    }
+    
+    reasons_col = None
+    try:
+        reasons_col = _col("REASONS S")
+    except Exception:
+        pass
+
+    if reasons_col and reasons_col in df_pbs_raw.columns:
+        def join_reasons(series):
+            seen = set()
+            unique_reasons = []
+            for val in series.dropna():
+                s_val = str(val).strip()
+                if s_val and s_val.lower() not in ("none", "", "nan"):
+                     if s_val.lower() not in seen:
+                         seen.add(s_val.lower())
+                         unique_reasons.append(s_val)
+            return "; ".join(unique_reasons) if unique_reasons else ""
+        
+        df_pbs_raw["Reason_for_aging"] = df_pbs_raw[reasons_col]
+        agg_dict["Reason_for_aging"] = join_reasons
+    else:
+        df_pbs_raw["Reason_for_aging"] = ""
+        agg_dict["Reason_for_aging"] = "first"
+
+    df_pbs = df_pbs_raw.groupby(biw_num_col, as_index=False).agg(agg_dict)
+    
+    # Ensure BIW NUMBER column name matches original lookup in final DataFrame
+    df_pbs["BIW NUMBER"] = df_pbs[biw_num_col]
+    df_pbs = df_pbs.sort_values("PBS_DT").reset_index(drop=True)
+    df_pbs["SR NO"] = range(1, len(df_pbs) + 1)
+
     summary_biw = _pivot(df_biw)
     summary_pt  = _pivot(df_pt)
+    summary_pbs = _pivot(df_pbs)
 
-    excel_bytes = _build_excel(df_biw, df_pt, analysis_date)
+    # Prepare Hold Cabs Report
+    df_hold_cabs = get_hold_cabs_report(
+        df_valid, biw_num_col, vin_col, vcode_col, prod_col, desc_col, hold_col, reasons_col, pbs_col, colour_col, ptced_col, analysis_date, holiday_dates
+    )
 
-    return excel_bytes, df_biw, df_pt, summary_biw, summary_pt
+    excel_bytes = _build_excel(df_biw, df_pt, df_hold_cabs, analysis_date)
+    pbs_excel_bytes = _build_pbs_excel(df_pbs, analysis_date)
+    hold_excel_bytes = _build_hold_excel(df_hold_cabs)
+
+    return excel_bytes, df_biw, df_pt, summary_biw, summary_pt, pbs_excel_bytes, df_pbs, summary_pbs, hold_excel_bytes, df_hold_cabs
 
 
 # ─────────────────────────────────────────────
@@ -292,6 +432,7 @@ def _pivot(df: pd.DataFrame) -> dict:
 def _build_excel(
     df_biw: pd.DataFrame,
     df_pt:  pd.DataFrame,
+    df_hold: pd.DataFrame,
     analysis_date: datetime.date,
 ) -> bytes:
     wb = Workbook()
@@ -304,6 +445,16 @@ def _build_excel(
 
     ws_pt = wb.create_sheet("PT to PBS")
     _fill_detail(ws_pt, df_pt, "PTCED")
+
+    ws_paint = wb.create_sheet("Paint shop Hold Cabs")
+    df_paint = df_hold[df_hold["Agency"] == "Paint shop"].copy()
+    df_paint["SR NO"] = range(1, len(df_paint) + 1)
+    _fill_hold_cab_detail(ws_paint, df_paint)
+
+    ws_biw_cabs = wb.create_sheet("BIW Hold Cabs")
+    df_biw_cabs = df_hold[df_hold["Agency"].isin(["Punch BIW", "NOVA BIW"])].copy()
+    df_biw_cabs["SR NO"] = range(1, len(df_biw_cabs) + 1)
+    _fill_hold_cab_detail(ws_biw_cabs, df_biw_cabs)
 
     out = BytesIO()
     wb.save(out)
@@ -472,3 +623,513 @@ def _fill_detail(ws, df: pd.DataFrame, date_col: str):
                 c.font = s["fnt_body"]
             c.alignment = s["left"] if ci == 2 else s["center"]
             c.border = s["bdr"]
+
+
+# ─────────────────────────────────────────────
+#  PBS Excel Building
+# ─────────────────────────────────────────────
+
+def _build_pbs_excel(
+    df_pbs: pd.DataFrame,
+    analysis_date: datetime.date,
+) -> bytes:
+    wb = Workbook()
+
+    _fill_pbs_summary(wb.active, df_pbs)
+    wb.active.title = "Summary"
+
+    ws_detail = wb.create_sheet("PBS Detail")
+    _fill_pbs_detail(ws_detail, df_pbs)
+
+    ws_hold = wb.create_sheet("Cabs >2 Days")
+    df_hold = df_pbs[df_pbs["aging_days"] > 2].copy().reset_index(drop=True)
+    df_hold["SR NO"] = range(1, len(df_hold) + 1)
+    _fill_pbs_hold_detail(ws_hold, df_hold)
+
+    out = BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+def _fill_pbs_summary(ws, df_pbs):
+    s = _styles()
+
+    for i, w in enumerate([5, 26, 20, 15, 15, 13, 13, 10, 10], 1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+
+    def write_section(df, start_row, section_title, lift_label):
+        r = start_row
+        ws.row_dimensions[r].height = 18
+
+        # Section title
+        ws.merge_cells(f"B{r}:I{r}")
+        c = ws.cell(r, 2, section_title)
+        c.font = s["fnt_title"]
+        c.alignment = s["left"]
+        r += 2
+
+        # Column headers
+        ws.row_dimensions[r].height = 22
+        headers = ["Model"] + BUCKET_ORDER + ["Total"]
+        for ci, h in enumerate(headers, 2):
+            c = ws.cell(r, ci, h)
+            c.fill = s["f_header"]
+            c.font = s["fnt_hdr"]
+            c.alignment = s["center"]
+            c.border = s["bdr"]
+        r += 1
+
+        # Model rows
+        pivot = _pivot(df)
+        for mi, model in enumerate(MODEL_ORDER):
+            ws.row_dimensions[r].height = 18
+            row_data = pivot[model]
+            fill = s["f_model0"] if mi % 2 == 0 else s["f_model1"]
+
+            c = ws.cell(r, 2, model)
+            c.fill = fill; c.font = s["fnt_body"]; c.alignment = s["left"]; c.border = s["bdr"]
+
+            for ci, bucket in enumerate(BUCKET_ORDER, 3):
+                val = row_data[bucket]
+                c = ws.cell(r, ci, val if val else None)
+                c.fill = fill; c.font = s["fnt_body"]; c.alignment = s["center"]; c.border = s["bdr"]
+
+            total = row_data["Total"]
+            c = ws.cell(r, 9, total if total else None)
+            c.fill = fill; c.font = s["fnt_total"]; c.alignment = s["center"]; c.border = s["bdr"]
+            r += 1
+
+        # Total lift row
+        ws.row_dimensions[r].height = 20
+        c = ws.cell(r, 2, lift_label)
+        c.fill = s["f_total"]; c.font = s["fnt_total"]; c.alignment = s["left"]; c.border = s["bdr"]
+
+        for ci, bucket in enumerate(BUCKET_ORDER, 3):
+            val = sum(pivot[m][bucket] for m in MODEL_ORDER)
+            c = ws.cell(r, ci, val)
+            c.fill = s["f_total"]; c.font = s["fnt_total"]; c.alignment = s["center"]; c.border = s["bdr"]
+
+        c = ws.cell(r, 9, len(df))
+        c.fill = s["f_total"]; c.font = s["fnt_total"]; c.alignment = s["center"]; c.border = s["bdr"]
+        r += 1
+
+        # J Block row
+        ws.row_dimensions[r].height = 18
+        j_fill = s["f_jblock"]
+        c = ws.cell(r, 2, "J Block")
+        c.fill = j_fill; c.font = s["fnt_body"]; c.alignment = s["left"]; c.border = s["bdr"]
+        for ci in range(3, 9):
+            c = ws.cell(r, ci, None)
+            c.fill = j_fill; c.border = s["bdr"]; c.font = s["fnt_body"]; c.alignment = s["center"]
+        c = ws.cell(r, 9, 0)
+        c.fill = j_fill; c.font = s["fnt_body"]; c.alignment = s["center"]; c.border = s["bdr"]
+        r += 1
+        return r
+
+    write_section(df_pbs, 2, "PBS - Age Analysis", "PBS Lift")
+
+
+def _fill_pbs_detail(ws, df: pd.DataFrame):
+    s = _styles()
+
+    col_widths = [8, 20, 15, 18, 16, 28, 14, 8, 26, 16, 18]
+    for i, w in enumerate(col_widths, 1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+
+    # Header row
+    ws.row_dimensions[1].height = 22
+    headers = ["SR NO", "VIN", "BIW NUMBER", "VEHICLE CODE", "PRODUCT", "SALES DESCRIPTION", "COLOUR", "SHOP", "PBS LIFT", "HOLD BY", "Ageing"]
+    for ci, h in enumerate(headers, 1):
+        c = ws.cell(1, ci, h)
+        c.fill = s["f_header"]
+        c.font = s["fnt_hdr"]
+        c.alignment = s["center"]
+        c.border = s["bdr"]
+
+    # Data rows
+    for ri, (_, row) in enumerate(df.iterrows(), 2):
+        ws.row_dimensions[ri].height = 16
+        is_alt = (ri % 2 == 0)
+        row_fill = s["f_model1"] if is_alt else s["f_white"]
+
+        ageing = row.get("Ageing", "")
+        bucket_fill = s["f_bucket"].get(ageing, s["f_white"])
+        bucket_font = s["fnt_white"] if ageing in BUCKET_FONT_WHITE else s["fnt_body"]
+
+        vals = [
+            int(row.get("SR NO", ri - 1)),
+            row.get("VIN", ""),
+            row.get("BIW NUMBER", ""),
+            row.get("VEHICLE CODE", ""),
+            row.get("MODEL_NAME", ""),
+            row.get("SALES DESCRIPTION", ""),
+            row.get("COLOUR", ""),
+            row.get("SHOP", ""),
+            row.get("PBS LIFT", ""),
+            row.get("HOLD BY", ""),
+            ageing,
+        ]
+
+        for ci, val in enumerate(vals, 1):
+            c = ws.cell(ri, ci)
+            c.value = val if val is not None else ""
+            if ci == 11:          # Ageing column – colour coded
+                c.fill = bucket_fill
+                c.font = bucket_font
+            else:
+                c.fill = row_fill
+                c.font = s["fnt_body"]
+            c.alignment = s["left"] if ci in (2, 3, 4, 6, 10) else s["center"]
+            c.border = s["bdr"]
+
+
+def _fill_pbs_hold_detail(ws, df: pd.DataFrame):
+    s = _styles()
+
+    col_widths = [8, 20, 15, 18, 16, 28, 14, 8, 26, 16, 10, 18, 45]
+    for i, w in enumerate(col_widths, 1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+
+    # Header row
+    ws.row_dimensions[1].height = 22
+    headers = ["SR NO", "VIN", "BIW NUMBER", "VEHICLE CODE", "PRODUCT", "SALES DESCRIPTION", "COLOUR", "SHOP", "PBS LIFT", "HOLD BY", "Days", "Ageing", "Reason for aging"]
+    for ci, h in enumerate(headers, 1):
+        c = ws.cell(1, ci, h)
+        c.fill = s["f_header"]
+        c.font = s["fnt_hdr"]
+        c.alignment = s["center"]
+        c.border = s["bdr"]
+
+    # Data rows
+    for ri, (_, row) in enumerate(df.iterrows(), 2):
+        ws.row_dimensions[ri].height = 16
+        is_alt = (ri % 2 == 0)
+        row_fill = s["f_model1"] if is_alt else s["f_white"]
+
+        ageing = row.get("Ageing", "")
+        bucket_fill = s["f_bucket"].get(ageing, s["f_white"])
+        bucket_font = s["fnt_white"] if ageing in BUCKET_FONT_WHITE else s["fnt_body"]
+
+        vals = [
+            int(row.get("SR NO", ri - 1)),
+            row.get("VIN", ""),
+            row.get("BIW NUMBER", ""),
+            row.get("VEHICLE CODE", ""),
+            row.get("MODEL_NAME", ""),
+            row.get("SALES DESCRIPTION", ""),
+            row.get("COLOUR", ""),
+            row.get("SHOP", ""),
+            row.get("PBS LIFT", ""),
+            row.get("HOLD BY", ""),
+            row.get("aging_days", 0),
+            ageing,
+            row.get("Reason_for_aging", ""),
+        ]
+
+        for ci, val in enumerate(vals, 1):
+            c = ws.cell(ri, ci)
+            c.value = val if val is not None else ""
+            if ci == 12:          # Ageing column – colour coded
+                c.fill = bucket_fill
+                c.font = bucket_font
+            else:
+                c.fill = row_fill
+                c.font = s["fnt_body"]
+            c.alignment = s["left"] if ci in (2, 3, 4, 6, 10, 13) else s["center"]
+            c.border = s["bdr"]
+
+
+def get_hold_cabs_report(df_valid, biw_num_col, vin_col, vcode_col, prod_col, desc_col, hold_col, reasons_col, pbs_col, colour_col, ptced_col, analysis_date, holiday_dates) -> pd.DataFrame:
+    # 1. Filter: PTCED is not null
+    df_ptced = df_valid[df_valid["PTCED_DT"].notna()].copy()
+    
+    # 2. Filter: HOLD BY is not null/empty/None
+    if hold_col and hold_col in df_ptced.columns:
+        df_hold = df_ptced[
+            df_ptced[hold_col].notna() & 
+            (df_ptced[hold_col].astype(str).str.strip().str.lower() != "none") & 
+            (df_ptced[hold_col].astype(str).str.strip() != "")
+        ].copy()
+    else:
+        return pd.DataFrame(columns=["SR NO", "VIN", "BIW NUMBER", "VEHICLE CODE", "PRODUCT", "COLOUR", "PTCED", "PBS LIFT", "Days", "HOLD BY", "Reason", "Location", "Agency"])
+
+    # 3. Resolve columns
+    df_hold["VIN"] = df_hold[vin_col]
+    df_hold["BIW NUMBER"] = df_hold[biw_num_col]
+    df_hold["VEHICLE CODE"] = df_hold[vcode_col]
+    df_hold["PRODUCT"] = df_hold["MODEL_NAME"]
+    df_hold["COLOUR"] = df_hold[colour_col] if colour_col else ""
+    df_hold["HOLD BY"] = df_hold[hold_col]
+    df_hold["PTCED"] = df_hold[ptced_col].fillna("")
+    df_hold["PBS LIFT"] = df_hold[pbs_col].fillna("")
+
+    # Resolve location: if PBS LIFT is not null -> pbs, else -> paintshop
+    df_hold["Location"] = df_hold["PBS_DT"].apply(
+        lambda x: "pbs" if pd.notna(x) else "paintshop"
+    )
+
+    # Calculate Days (aging days)
+    def calc_days(row):
+        loc = row["Location"]
+        if loc == "pbs":
+            dt = row["PBS_DT"]
+        else:
+            dt = row["PTCED_DT"]
+        return _aging_days(dt, analysis_date, holiday_dates) if pd.notna(dt) else 0
+
+    df_hold["Days"] = df_hold.apply(calc_days, axis=1)
+
+    # Resolve agency
+    def _map_agency(val):
+        if pd.isna(val):
+            return ""
+        s_val = str(val).strip().lower()
+        if s_val == "129505":
+            return "Paint shop"
+        elif s_val == "dss293693":
+            return "Punch BIW"
+        elif s_val == "q1":
+            return "NOVA BIW"
+        return str(val).strip()
+
+    df_hold["Agency"] = df_hold["HOLD BY"].apply(_map_agency)
+
+    # 4. Group by BIW NUMBER to aggregate Reasons and keep unique rows
+    agg_dict = {
+        "VIN": "first",
+        "VEHICLE CODE": "first",
+        "PRODUCT": "first",
+        "COLOUR": "first",
+        "HOLD BY": "first",
+        "Location": "first",
+        "Agency": "first",
+        "PTCED_DT": "first",
+        "PTCED": "first",
+        "PBS LIFT": "first",
+        "Days": "first",
+    }
+
+    if reasons_col and reasons_col in df_hold.columns:
+        def join_reasons(series):
+            seen = set()
+            unique_reasons = []
+            for val in series.dropna():
+                s_val = str(val).strip()
+                if s_val and s_val.lower() not in ("none", "", "nan"):
+                     if s_val.lower() not in seen:
+                         seen.add(s_val.lower())
+                         unique_reasons.append(s_val)
+            return "; ".join(unique_reasons) if unique_reasons else ""
+        
+        df_hold["Reason"] = df_hold[reasons_col]
+        agg_dict["Reason"] = join_reasons
+    else:
+        df_hold["Reason"] = ""
+        agg_dict["Reason"] = "first"
+
+    df_grouped = df_hold.groupby("BIW NUMBER", as_index=False).agg(agg_dict)
+    
+    # Sort by PTCED_DT
+    df_grouped = df_grouped.sort_values("PTCED_DT").reset_index(drop=True)
+    df_grouped["SR NO"] = range(1, len(df_grouped) + 1)
+    
+    return df_grouped
+
+
+def _build_hold_excel(df_hold: pd.DataFrame) -> bytes:
+    wb = Workbook()
+    
+    # 1. Summary sheet
+    ws_sum = wb.active
+    ws_sum.title = "Summary"
+    _fill_hold_summary(ws_sum, df_hold)
+    
+    # 2. Paint shop Cabs sheet
+    ws_paint = wb.create_sheet("Paint shop Cabs")
+    df_paint = df_hold[df_hold["Agency"] == "Paint shop"].copy()
+    df_paint["SR NO"] = range(1, len(df_paint) + 1)
+    _fill_hold_cab_detail(ws_paint, df_paint)
+    
+    # 3. BIW Cabs sheet
+    ws_biw = wb.create_sheet("BIW Cabs")
+    df_biw_cabs = df_hold[df_hold["Agency"].isin(["Punch BIW", "NOVA BIW"])].copy()
+    df_biw_cabs["SR NO"] = range(1, len(df_biw_cabs) + 1)
+    _fill_hold_cab_detail(ws_biw, df_biw_cabs)
+    
+    out = BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+def _fill_hold_summary(ws, df: pd.DataFrame):
+    s = _styles()
+    
+    # Column widths
+    ws.column_dimensions["B"].width = 25
+    ws.column_dimensions["C"].width = 15
+    ws.column_dimensions["E"].width = 25
+    ws.column_dimensions["F"].width = 15
+    
+    # Title Block for Table 1
+    ws.merge_cells("B2:C2")
+    ws["B2"] = "Product wise Hold Cabs"
+    ws["B2"].font = s["fnt_hdr"]
+    ws["B2"].fill = s["f_header"]
+    ws["B2"].alignment = s["center"]
+    
+    # Headers Table 1
+    ws["B3"] = "Product"
+    ws["B3"].font = s["fnt_hdr"]
+    ws["B3"].fill = s["f_header"]
+    ws["B3"].border = s["bdr"]
+    ws["B3"].alignment = s["left"]
+    
+    ws["C3"] = "Count"
+    ws["C3"].font = s["fnt_hdr"]
+    ws["C3"].fill = s["f_header"]
+    ws["C3"].border = s["bdr"]
+    ws["C3"].alignment = s["center"]
+    
+    # Write Product counts
+    products = ["Punch", "Nova", "Harrier", "Safari", "Harrier EV"]
+    r = 4
+    for p in products:
+        c_prod = df[df["PRODUCT"] == p]
+        count = len(c_prod)
+        
+        c = ws.cell(r, 2, p)
+        c.font = s["fnt_body"]
+        c.border = s["bdr"]
+        c.alignment = s["left"]
+        
+        c2 = ws.cell(r, 3, count if count else None)
+        c2.font = s["fnt_body"]
+        c2.border = s["bdr"]
+        c2.alignment = s["center"]
+        r += 1
+        
+    # Total product row
+    c = ws.cell(r, 2, "Total")
+    c.font = s["fnt_total"]
+    c.fill = s["f_total"]
+    c.border = s["bdr"]
+    c.alignment = s["left"]
+    
+    c2 = ws.cell(r, 3, len(df))
+    c2.font = s["fnt_total"]
+    c2.fill = s["f_total"]
+    c2.border = s["bdr"]
+    c2.alignment = s["center"]
+    
+    # Title Block for Table 2
+    ws.merge_cells("E2:F2")
+    ws["E2"] = "Agency wise Hold Cabs"
+    ws["E2"].font = s["fnt_hdr"]
+    ws["E2"].fill = s["f_header"]
+    ws["E2"].alignment = s["center"]
+    
+    # Headers Table 2
+    ws["E3"] = "Agency"
+    ws["E3"].font = s["fnt_hdr"]
+    ws["E3"].fill = s["f_header"]
+    ws["E3"].border = s["bdr"]
+    ws["E3"].alignment = s["left"]
+    
+    ws["F3"] = "Count"
+    ws["F3"].font = s["fnt_hdr"]
+    ws["F3"].fill = s["f_header"]
+    ws["F3"].border = s["bdr"]
+    ws["F3"].alignment = s["center"]
+    
+    agencies = ["Paint shop", "Punch BIW", "NOVA BIW"]
+    r_ag = 4
+    for ag in agencies:
+        c_ag = df[df["Agency"] == ag]
+        count = len(c_ag)
+        
+        c = ws.cell(r_ag, 5, ag)
+        c.font = s["fnt_body"]
+        c.border = s["bdr"]
+        c.alignment = s["left"]
+        
+        c2 = ws.cell(r_ag, 6, count if count else None)
+        c2.font = s["fnt_body"]
+        c2.border = s["bdr"]
+        c2.alignment = s["center"]
+        r_ag += 1
+        
+    # Check for any other agencies
+    other_cabs = df[~df["Agency"].isin(agencies)]
+    if len(other_cabs) > 0:
+        c = ws.cell(r_ag, 5, "Other")
+        c.font = s["fnt_body"]
+        c.border = s["bdr"]
+        c.alignment = s["left"]
+        
+        c2 = ws.cell(r_ag, 6, len(other_cabs))
+        c2.font = s["fnt_body"]
+        c2.border = s["bdr"]
+        c2.alignment = s["center"]
+        r_ag += 1
+        
+    # Total agency row
+    c = ws.cell(r_ag, 5, "Total")
+    c.font = s["fnt_total"]
+    c.fill = s["f_total"]
+    c.border = s["bdr"]
+    c.alignment = s["left"]
+    
+    c2 = ws.cell(r_ag, 6, len(df))
+    c2.font = s["fnt_total"]
+    c2.fill = s["f_total"]
+    c2.border = s["bdr"]
+    c2.alignment = s["center"]
+
+
+def _fill_hold_cab_detail(ws, df: pd.DataFrame):
+    s = _styles()
+
+    col_widths = [8, 20, 15, 18, 16, 14, 26, 26, 10, 16, 45, 16, 16]
+    for i, w in enumerate(col_widths, 1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+
+    # Header row
+    ws.row_dimensions[1].height = 22
+    headers = ["SR NO", "VIN", "BIW NO", "VEHICLE CODE", "PRODUCT", "COLOUR", "PTCED", "PBS LIFT", "Days", "HOLD BY", "Reason", "Location", "Agency"]
+    for ci, h in enumerate(headers, 1):
+        c = ws.cell(1, ci, h)
+        c.fill = s["f_header"]
+        c.font = s["fnt_hdr"]
+        c.alignment = s["center"]
+        c.border = s["bdr"]
+
+    # Data rows
+    for ri, (_, row) in enumerate(df.iterrows(), 2):
+        ws.row_dimensions[ri].height = 16
+        is_alt = (ri % 2 == 0)
+        row_fill = s["f_model1"] if is_alt else s["f_white"]
+
+        vals = [
+            int(row.get("SR NO", ri - 1)),
+            row.get("VIN", ""),
+            row.get("BIW NUMBER", ""),
+            row.get("VEHICLE CODE", ""),
+            row.get("PRODUCT", ""),
+            row.get("COLOUR", ""),
+            row.get("PTCED", ""),
+            row.get("PBS LIFT", ""),
+            row.get("Days", 0),
+            row.get("HOLD BY", ""),
+            row.get("Reason", ""),
+            row.get("Location", ""),
+            row.get("Agency", ""),
+        ]
+
+        for ci, val in enumerate(vals, 1):
+            c = ws.cell(ri, ci)
+            c.value = val if val is not None else ""
+            c.fill = row_fill
+            c.font = s["fnt_body"]
+            c.alignment = s["left"] if ci in (2, 3, 4, 11, 13) else s["center"]
+            c.border = s["bdr"]
+

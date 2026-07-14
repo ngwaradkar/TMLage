@@ -4,11 +4,13 @@ Run with:  streamlit run app.py
 """
 
 import datetime
+import re
 import pandas as pd
 import streamlit as st
 
 from process import (
     process_aging,
+    extract_date_from_filename,
     MODEL_ORDER,
     BUCKET_ORDER,
     BUCKET_FILLS,
@@ -285,8 +287,15 @@ st.markdown(
 # ──────────────────────────────────────────────────────────────
 #  Session state initialisation
 # ──────────────────────────────────────────────────────────────
+
 if "holidays" not in st.session_state:
     st.session_state.holidays: list[datetime.date] = []
+
+if "last_uploaded_name" not in st.session_state:
+    st.session_state.last_uploaded_name = None
+
+if "default_analysis_date" not in st.session_state:
+    st.session_state.default_analysis_date = datetime.date.today()
 
 # ──────────────────────────────────────────────────────────────
 #  SIDEBAR  –  Holiday Manager
@@ -364,12 +373,18 @@ with up_col:
         help="Upload the PPC Float Report exported from SAP (CSV, XLSX, XLS, or XLSB).",
         label_visibility="collapsed",
     )
+    if uploaded is not None and uploaded.name != st.session_state.last_uploaded_name:
+        st.session_state.last_uploaded_name = uploaded.name
+        parsed_date = extract_date_from_filename(uploaded.name)
+        if parsed_date is not None:
+            st.session_state.default_analysis_date = parsed_date
+            st.rerun()
 
 with cfg_col:
     st.markdown('<p class="section-label">📆 Analysis Date</p>', unsafe_allow_html=True)
     analysis_date = st.date_input(
         "Analysis Date",
-        value=datetime.date.today(),
+        value=st.session_state.default_analysis_date,
         help="Aging is calculated from BIW LIFTING / PTCED date up to this date.",
         label_visibility="collapsed",
     )
@@ -399,7 +414,7 @@ if generate:
     with st.spinner("⏳ Processing … please wait"):
         try:
             file_bytes = uploaded.read()
-            excel_bytes, df_biw, df_pt, sum_biw, sum_pt = process_aging(
+            excel_bytes, df_biw, df_pt, sum_biw, sum_pt, pbs_excel_bytes, df_pbs, sum_pbs, hold_excel_bytes, df_hold_cabs = process_aging(
                 file_bytes,
                 uploaded.name,
                 analysis_date,
@@ -411,6 +426,11 @@ if generate:
                 df_pt=df_pt,
                 sum_biw=sum_biw,
                 sum_pt=sum_pt,
+                pbs_excel_bytes=pbs_excel_bytes,
+                df_pbs=df_pbs,
+                sum_pbs=sum_pbs,
+                hold_excel_bytes=hold_excel_bytes,
+                df_hold_cabs=df_hold_cabs,
                 analysis_date=analysis_date,
             )
         except Exception as exc:
@@ -421,38 +441,61 @@ if generate:
             st.stop()
 
 # ── Show results if available ──────────────────────────────────
-if "excel_bytes" not in st.session_state:
+if "excel_bytes" not in st.session_state or "pbs_excel_bytes" not in st.session_state or "hold_excel_bytes" not in st.session_state:
     st.stop()
 
-ad        = st.session_state["analysis_date"]
-df_biw    = st.session_state["df_biw"]
-df_pt     = st.session_state["df_pt"]
-sum_biw   = st.session_state["sum_biw"]
-sum_pt    = st.session_state["sum_pt"]
-ex_bytes  = st.session_state["excel_bytes"]
+ad            = st.session_state["analysis_date"]
+df_biw        = st.session_state["df_biw"]
+df_pt         = st.session_state["df_pt"]
+df_pbs        = st.session_state["df_pbs"]
+df_hold_cabs  = st.session_state["df_hold_cabs"]
+sum_biw       = st.session_state["sum_biw"]
+sum_pt        = st.session_state["sum_pt"]
+sum_pbs       = st.session_state["sum_pbs"]
+ex_bytes      = st.session_state["excel_bytes"]
+pbs_ex_bytes  = st.session_state["pbs_excel_bytes"]
+hold_ex_bytes = st.session_state["hold_excel_bytes"]
 
 st.success(
-    f"✅ Report generated for **{ad.strftime('%d %b %Y')}**  "
-    f"— {len(df_biw)} vehicles in BIW→PT, {len(df_pt)} in PT→PBS."
+    f"✅ Reports generated for **{ad.strftime('%d %b %Y')}**  "
+    f"— {len(df_biw)} in BIW→PT, {len(df_pt)} in PT→PBS, {len(df_pbs)} in PBS, {len(df_hold_cabs)} hold cabs."
 )
 
 # ── KPI metrics ───────────────────────────────────────────────
 st.markdown("<br>", unsafe_allow_html=True)
-m1, m2, m3, m4 = st.columns(4)
+m1, m2, m3, m4, m5, m6 = st.columns(6)
 m1.metric("🔵 BIW → PT",     len(df_biw))
 m2.metric("🟡 PT → PBS",     len(df_pt))
-m3.metric("📅 Analysis Date", ad.strftime("%d %b %Y"))
-m4.metric("🏖️ Holidays Excl.", n_hols)
+m3.metric("🟢 PBS",          len(df_pbs))
+m4.metric("🔴 Hold Cabs",    len(df_hold_cabs))
+m5.metric("📅 Analysis Date", ad.strftime("%d %b %Y"))
+m6.metric("🏖️ Holidays Excl.", n_hols)
 
 st.markdown("<br>", unsafe_allow_html=True)
 
-# ── Download button ───────────────────────────────────────────
-dl_col, _ = st.columns([2, 3])
-with dl_col:
+# ── Download buttons ───────────────────────────────────────────
+dl_col1, dl_col2, dl_col3 = st.columns(3, gap="medium")
+with dl_col1:
     st.download_button(
-        label="⬇️ Download Excel Report",
+        label="⬇️ Download Excel Report (BIW & PT)",
         data=ex_bytes,
         file_name=f"Paint_WBS_Ageing_Analysis_{ad.strftime('%d-%m-%Y')}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+    )
+with dl_col2:
+    st.download_button(
+        label="⬇️ Download PBS Aging Report",
+        data=pbs_ex_bytes,
+        file_name=f"PBS_Ageing_Report_{ad.strftime('%d-%m-%Y')}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+    )
+with dl_col3:
+    st.download_button(
+        label="⬇️ Download Hold Cab Report",
+        data=hold_ex_bytes,
+        file_name=f"Hold_Cab_Report_{ad.strftime('%d-%m-%Y')}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         use_container_width=True,
     )
@@ -543,10 +586,10 @@ def _style_aging(val):
 
 
 # ─────────────────────────────────────────────────────────────
-#  Tabs: Summary | BIW to PT | PT to PBS
+#  Tabs: Summary | BIW to PT | PT to PBS | PBS | Hold Cab Report
 # ─────────────────────────────────────────────────────────────
-tab_sum, tab_biw, tab_pt = st.tabs(
-    ["📊 Summary", "🔵 BIW to PT Detail", "🟡 PT to PBS Detail"]
+tab_sum, tab_biw, tab_pt, tab_pbs, tab_hold = st.tabs(
+    ["📊 Summary", "🔵 BIW to PT Detail", "🟡 PT to PBS Detail", "🟢 PBS Detail", "🔴 Hold Cab Report"]
 )
 
 # ── Tab 1: Summary ─────────────────────────────────────────
@@ -558,6 +601,11 @@ with tab_sum:
 
     st.markdown('<p class="summary-section-title">PT to PBS – Age Analysis</p>', unsafe_allow_html=True)
     st.markdown(_html_summary_table(sum_pt, "PT to PBS Lift"), unsafe_allow_html=True)
+
+    st.markdown("<br>", unsafe_allow_html=True)
+
+    st.markdown('<p class="summary-section-title">PBS – Age Analysis</p>', unsafe_allow_html=True)
+    st.markdown(_html_summary_table(sum_pbs, "PBS Lift"), unsafe_allow_html=True)
 
 
 # ── Tab 2: BIW to PT detail ────────────────────────────────
@@ -639,6 +687,91 @@ with tab_pt:
             _style_aging, subset=["Ageing"]
         )
         st.dataframe(styled, use_container_width=True, hide_index=True, height=500)
+
+
+# ── Tab 4: PBS detail ──────────────────────────────────────
+with tab_pbs:
+    if df_pbs.empty:
+        st.info("No vehicles currently in PBS stage.")
+    else:
+        f1, f2, f3 = st.columns(3)
+        models_pbs   = ["All"] + sorted(df_pbs["MODEL_NAME"].dropna().unique().tolist())
+        buckets_pbs  = ["All"] + [b for b in BUCKET_ORDER if b in df_pbs["Ageing"].values]
+        shops_pbs    = ["All"] + sorted(df_pbs["SHOP"].dropna().unique().tolist())
+
+        sel_model_pbs  = f1.selectbox("Model",  models_pbs,  key="pbs_model")
+        sel_bucket_pbs = f2.selectbox("Ageing", buckets_pbs, key="pbs_bucket")
+        sel_shop_pbs   = f3.selectbox("Shop",   shops_pbs,   key="pbs_shop")
+
+        view = df_pbs.copy()
+        if sel_model_pbs  != "All": view = view[view["MODEL_NAME"] == sel_model_pbs]
+        if sel_bucket_pbs != "All": view = view[view["Ageing"]     == sel_bucket_pbs]
+        if sel_shop_pbs   != "All": view = view[view["SHOP"]       == sel_shop_pbs]
+
+        disp_cols = {
+            "SR NO":            "Sr No",
+            "VIN":              "VIN",
+            "BIW NUMBER":       "BIW Number",
+            "VEHICLE CODE":     "Vehicle Code",
+            "MODEL_NAME":       "Product",
+            "SALES DESCRIPTION":"Sales Description",
+            "COLOUR":           "Colour",
+            "SHOP":             "Shop",
+            "PBS LIFT":         "PBS Lift",
+            "HOLD BY":          "Hold By",
+            "aging_days":       "Days",
+            "Ageing":           "Ageing",
+            "Reason_for_aging": "Reason for aging"
+        }
+        available = [c for c in disp_cols if c in view.columns]
+        view_disp = view[available].rename(columns=disp_cols)
+
+        st.caption(f"Showing {len(view_disp)} of {len(df_pbs)} records")
+
+        styled = view_disp.style.map(
+            _style_aging, subset=["Ageing"]
+        )
+        st.dataframe(styled, use_container_width=True, hide_index=True, height=500)
+
+
+# ── Tab 5: Hold Cab Report ──────────────────────────────────
+with tab_hold:
+    if df_hold_cabs.empty:
+        st.info("No cabs currently on hold between PTCED and PBS stages.")
+    else:
+        # Filters
+        f1, f2 = st.columns(2)
+        agencies_h  = ["All"] + sorted(df_hold_cabs["Agency"].dropna().unique().tolist())
+        locations_h = ["All"] + sorted(df_hold_cabs["Location"].dropna().unique().tolist())
+
+        sel_agency_h   = f1.selectbox("Agency",   agencies_h,   key="hold_agency")
+        sel_location_h = f2.selectbox("Location", locations_h,  key="hold_location")
+
+        view = df_hold_cabs.copy()
+        if sel_agency_h   != "All": view = view[view["Agency"] == sel_agency_h]
+        if sel_location_h != "All": view = view[view["Location"] == sel_location_h]
+
+        disp_cols = {
+            "SR NO":         "Sr No",
+            "VIN":           "VIN",
+            "BIW NUMBER":    "BIW No",
+            "VEHICLE CODE":  "Vehicle Code",
+            "PRODUCT":       "Product",
+            "COLOUR":        "Colour",
+            "PTCED":         "PTCED",
+            "PBS LIFT":      "PBS Lift",
+            "Days":          "Days",
+            "HOLD BY":       "Hold By",
+            "Reason":        "Reason",
+            "Location":      "Location",
+            "Agency":        "Agency",
+        }
+        available = [c for c in disp_cols if c in view.columns]
+        view_disp = view[available].rename(columns=disp_cols)
+
+        st.caption(f"Showing {len(view_disp)} of {len(df_hold_cabs)} records")
+        st.dataframe(view_disp, use_container_width=True, hide_index=True, height=500)
+
 
 # ── Footer ──────────────────────────────────────────────────
 st.markdown(
