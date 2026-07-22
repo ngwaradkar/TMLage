@@ -161,11 +161,23 @@ def _read_xlsx(file_bytes: bytes) -> pd.DataFrame:
     return df
 
 
+def _read_html(file_bytes: bytes) -> pd.DataFrame:
+    dfs = pd.read_html(BytesIO(file_bytes), header=0)
+    if not dfs:
+        raise ValueError("No HTML table found in file.")
+    df = dfs[0]
+    df.columns = [str(c).strip() if c is not None else "" for c in df.columns]
+    return df
+
+
 def _read_csv(file_bytes: bytes) -> pd.DataFrame:
     try:
         df = pd.read_csv(BytesIO(file_bytes), header=0, encoding="utf-8")
     except UnicodeDecodeError:
         df = pd.read_csv(BytesIO(file_bytes), header=0, encoding="cp1252")
+    # If the CSV parser returned a single column containing HTML tags, it's HTML not CSV
+    if len(df.columns) == 1 and any(tag in str(df.columns[0]).lower() for tag in ["<html", "<table", "<style"]):
+        raise ValueError("File contains HTML markup, not CSV.")
     # Strip whitespace from column names for consistency
     df.columns = [str(c).strip() for c in df.columns]
     return df
@@ -174,42 +186,28 @@ def _read_csv(file_bytes: bytes) -> pd.DataFrame:
 def read_float_report(file_bytes: bytes, filename: str) -> pd.DataFrame:
     fn_lower = filename.lower()
     
-    # Try reading based on extension first
+    # Try reading based on extension first, then fallback to others
     if fn_lower.endswith(".xlsb"):
-        try:
-            return _read_xlsb(file_bytes)
-        except Exception:
-            pass
+        readers = [_read_xlsb, _read_xlsx, _read_html, _read_csv]
     elif fn_lower.endswith(".csv"):
+        readers = [_read_csv, _read_html, _read_xlsx, _read_xlsb]
+    elif fn_lower.endswith((".xlsx", ".xls", ".html", ".htm")):
+        readers = [_read_xlsx, _read_html, _read_xlsb, _read_csv]
+    else:
+        readers = [_read_xlsb, _read_xlsx, _read_html, _read_csv]
+
+    for reader in readers:
         try:
-            return _read_csv(file_bytes)
+            df = reader(file_bytes)
+            # Ensure it returned a valid dataframe with multiple columns
+            if isinstance(df, pd.DataFrame) and not df.empty and len(df.columns) > 1:
+                return df
         except Exception:
             pass
-    elif fn_lower.endswith((".xlsx", ".xls")):
-        try:
-            return _read_xlsx(file_bytes)
-        except Exception:
-            pass
-
-    # Fallback/Auto-detection: try parsing formats sequentially
-    try:
-        return _read_xlsb(file_bytes)
-    except Exception:
-        pass
-
-    try:
-        return _read_xlsx(file_bytes)
-    except Exception:
-        pass
-
-    try:
-        return _read_csv(file_bytes)
-    except Exception:
-        pass
 
     raise ValueError(
         "Could not automatically detect the file format. Please ensure you are uploading "
-        "a valid raw PPC Float Report (XLSB, XLSX, XLS, or CSV)."
+        "a valid raw PPC Float Report (XLSB, XLSX, XLS, HTML, or CSV)."
     )
 
 

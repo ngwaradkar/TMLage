@@ -6,6 +6,7 @@ __pycache__/
 # Excel input files (sensitive data – don't commit)
 *.xlsb
 *.xlsx
+*.xls
 ~$*
 
 # Environment
